@@ -1,131 +1,219 @@
-import asyncio, os, logging, hmac, time, secrets
-from collections import OrderedDict
-import aiohttp
-from aiohttp import web
-from translation import process, TranslationError, MAX_BYTES
+"""Quran Companion Telegram bot."""
+from __future__ import annotations
 
-LABELS={'line':'📘 ترجمة سطرية','arabic':'📗 عربية كاملة'}
-WELCOME='QMR Translate 🩺\nاختر طريقة الترجمة، ثم أرسل ملف PDF نصيًا باللغة الإنجليزية.\n\n📘 سطرية: كل سطر إنجليزي وتحته العربية.\n📗 عربية كاملة: استبدال النص الإنجليزي بالعربية داخل الصفحات إن اتسعت.\n\nالنتيجة تصل هنا كملف PDF. الخدمة مجانية ضمن حدود Gemini والاستضافة؛ لا مدفوعات. لا ترسل بيانات مرضى تعريفية.\n\nيمكنك أيضًا اختيار زر الموقع للترجمة يدويًا عبر Online Doc Translator.'
-HELP='أرسل PDF نصيًا، ثم اختر أحد الخيارين أسفل رسالة الملف. يمكنك أيضًا اختيار الوضع قبل الإرسال.\n\nالحد الحالي: 20 MB، و120 صفحة، و150 ألف حرف. الملفات المصوّرة أو المحتوية على صور غير مدعومة حاليًا.\n\nالسطرية تزيد عدد الصفحات. العربية الكاملة تحافظ على ترتيب الصفحات، وقد تختلف فواصل الأسطر؛ إذا لم يتسع النص يُعاد تنسيقه تلقائيًا دون قص.\n\n/status لحالة المعالجة، و/cancel لإلغائها.'
-PRIVACY='الملف يُنزّل مؤقتًا للمعالجة، ويُرسل النص إلى Gemini. قد تستخدم Google محتوى المستوى المجاني لتحسين منتجاتها.\n\nاستخدم ملفات تعليمية خالية من بيانات المرضى التعريفية. اختيار وضع الترجمة يؤكد موافقتك على هذه المعالجة.\n\nلا نحفظ الملفات في قاعدة بيانات ولا نسجل محتواها. تُحذف المراجع المؤقتة بعد المعالجة؛ Telegram يحتفظ بالرسائل وفق سياسته.'
-REVIEW='راجع الجرعات والأرقام والوحدات والنفي والمصطلحات مقابل الأصل. يفحص البوت اكتمال المقاطع وترتيبها وبعض الأرقام والرموز؛ هذه الفحوص لا تضمن صحة المعنى الطبي.\n\nالترجمة تنقل محتوى المصدر ولا تصحح أخطاءه العلمية. لا تعتمد عليها لاتخاذ قرار علاجي دون مراجعة مختص.'
-def button(text,data):return {'text':text,'callback_data':data}
-def menu():return {'inline_keyboard':[[button(LABELS['line'],'mode:line'),button(LABELS['arabic'],'mode:arabic')],[{'text':'🌐 ترجمة عبر الموقع','url':'https://www.onlinedoctranslator.com/ar/'}],[button('📋 التعليمات','help'),button('🔒 الخصوصية','privacy')],[button('🩺 مراجعة النتيجة','review'),button('⏳ حالة الملف','status')]]}
-class Bot:
- def __init__(self,token):
-  self.token=token;self.modes={};self.pending=OrderedDict();self.jobs={};self.seen=OrderedDict();self.worker=asyncio.Semaphore(1)
- async def api(self,method,**payload):
-  async with self.http.post('https://api.telegram.org/bot'+self.token+'/'+method,json=payload,timeout=aiohttp.ClientTimeout(total=15)) as r:
-   result=await r.json()
-   if not result.get('ok'):raise RuntimeError('Telegram request failed')
-   return result['result']
- async def say(self,chat,text,markup=None):
-  return await self.api('sendMessage',chat_id=chat,text=text,reply_markup=markup or menu())
- async def handle(self,u):
-  cb=u.get('callback_query');m=(cb.get('message') if cb else u.get('message')) or {}
-  if cb:await self.api('answerCallbackQuery',callback_query_id=cb['id'])
-  if m.get('chat',{}).get('type')!='private':return
-  chat=m['chat']['id'];action=cb.get('data','') if cb else (m.get('text') or '').split(' ')[0].split('@')[0].lstrip('/')
-  if action.startswith('mode:'):
-   mode=action.split(':')[1]
-   if mode not in LABELS:return
-   self.modes[chat]=mode
-   if len(self.modes)>5000:self.modes.pop(next(iter(self.modes)))
-   return await self.say(chat,LABELS[mode]+'\nأرسل الآن ملف PDF نصيًا. اقرأ /privacy قبل الإرسال؛ لا ترسل بيانات مرضى تعريفية.')
-  if action.startswith('file:'):
-   parts=action.split(':')
-   if len(parts)!=3 or parts[2] not in LABELS:return
-   item=self.pending.get(parts[1])
-   if not item or item['chat']!=chat or time.monotonic()-item['time']>1800:
-    return await self.say(chat,'انتهت صلاحية اختيار الملف أو أعيد تشغيل الخدمة. أرسل الملف مجددًا.')
-   if chat in self.jobs:return await self.say(chat,'لديك ملف قيد المعالجة. انتظر وصوله أو استخدم /cancel.')
-   if len(self.jobs)>=4:return await self.say(chat,'الخدمة مشغولة حاليًا. حاول بعد انتهاء الملفات الحالية.')
-   if not os.getenv('GEMINI_API_KEY'):return await self.say(chat,'خدمة الترجمة غير مهيأة بعد؛ تواصل مع المسؤول.')
-   await self.say(chat,'⏳ استلمت طلبك: '+LABELS[parts[2]]+'\nسأرسل النتيجة هنا. قد تستغرق المعالجة عدة دقائق. /cancel للإلغاء.')
-   self.pending.pop(parts[1],None)
-   task=asyncio.create_task(self.job(chat,item['doc'],parts[2]));self.jobs[chat]=task
-   return
-  if action=='cancel':
-   task=self.jobs.get(chat)
-   if task:task.cancel();await self.say(chat,'أُرسل طلب الإلغاء. لن يُرسل ملف جديد بعد تأكيد انتهاء المعالجة.')
-   else:await self.say(chat,'لا يوجد ملف قيد المعالجة.')
-   return
-  if action=='status':return await self.say(chat,'⏳ ملفك قيد المعالجة أو ينتظر دوره.' if chat in self.jobs else '✅ جاهز لاستلام ملف جديد. اختر طريقة الترجمة.')
-  if m.get('document') and not cb:
-   d=m['document']
-   if not str(d.get('file_name','')).lower().endswith('.pdf'):return await self.say(chat,'أرسل ملف PDF. Word والصور ليست مدعومة في الإصدار الحالي.')
-   if not isinstance(d.get('file_size'),int) or d['file_size']>MAX_BYTES:return await self.say(chat,'الحد الحالي 20 MB لكل ملف. قسّمه إلى أجزاء أصغر.')
-   if chat in self.jobs:return await self.say(chat,'انتظر انتهاء ملفك الحالي أو استخدم /cancel.')
-   for key,item in list(self.pending.items()):
-    if item['chat']==chat or time.monotonic()-item['time']>1800:self.pending.pop(key,None)
-   nonce=secrets.token_hex(6);self.pending[nonce]={'chat':chat,'doc':d,'time':time.monotonic()}
-   while len(self.pending)>128:self.pending.popitem(last=False)
-   preferred=self.modes.get(chat)
-   rows=[[button(LABELS[x]+(' ✓' if preferred==x else ''),f'file:{nonce}:{x}')] for x in LABELS]
-   rows.append([{'text':'🌐 استخدام موقع الترجمة بدل البوت','url':'https://www.onlinedoctranslator.com/ar/'}])
-   rows.append([button('🔒 سياسة المعالجة','privacy')])
-   return await self.say(chat,'📄 '+str(d.get('file_name','PDF'))[:150]+'\nاختر طريقة ترجمة هذا الملف.\n\nبالاختيار تؤكد أن الملف خالٍ من بيانات المرضى التعريفية وتوافق على إرساله إلى Gemini وفق /privacy.',{'inline_keyboard':rows})
-  texts={'start':WELCOME,'help':HELP,'privacy':PRIVACY,'review':REVIEW,'about':WELCOME,'buy':'الخدمة مجانية. لا نجوم أو باقات.\n\n'+WELCOME}
-  await self.say(chat,texts.get(action,WELCOME))
- async def job(self,chat,document,mode):
-  try:
-   async with asyncio.timeout(900):
-    async with self.worker:
-     info=await self.api('getFile',file_id=document['file_id'])
-     if info.get('file_size',0)>MAX_BYTES:raise TranslationError('حجم الملف أكبر من 20 MB.')
-     async with self.http.get('https://api.telegram.org/file/bot'+self.token+'/'+info['file_path'],timeout=aiohttp.ClientTimeout(total=90)) as r:
-      if r.status!=200:raise TranslationError('تعذر تنزيل الملف من Telegram؛ أرسله مجددًا.')
-      data=bytearray()
-      async for chunk in r.content.iter_chunked(65536):
-       data.extend(chunk)
-       if len(data)>MAX_BYTES:raise TranslationError('الملف أكبر من الحد الحالي 20 MB.')
-     result=await process(self.http,os.environ['GEMINI_API_KEY'],bytes(data),mode)
-     form=aiohttp.FormData();form.add_field('chat_id',str(chat));form.add_field('caption',LABELS[mode]+'\nفُحص ترتيب المقاطع والأرقام والرموز الأساسية. راجع الدقة الطبية مقابل الأصل. /review')
-     form.add_field('document',result,filename='QMR_'+mode+'.pdf',content_type='application/pdf')
-     async with self.http.post('https://api.telegram.org/bot'+self.token+'/sendDocument',data=form,timeout=aiohttp.ClientTimeout(total=90)) as r:
-      response=await r.json()
-      if not response.get('ok'):raise TranslationError('اكتملت الترجمة لكن تعذر إرسال الملف. أعد المحاولة.')
-     await self.say(chat,'✅ أرسلت النتيجة. يمكنك إرسال ملف جديد أو اختيار وضع آخر.')
-  except asyncio.CancelledError:
-   await self.say(chat,'أُلغيت المعالجة. يمكنك إرسال ملف جديد.');raise
-  except TranslationError as e:await self.say(chat,'⚠️ '+str(e))
-  except asyncio.TimeoutError:await self.say(chat,'انتهت مهلة المعالجة. جرّب ملفًا أصغر أو حاول لاحقًا.')
-  except Exception as e:
-   logging.warning('Translation job failed: %s',type(e).__name__)
-   try:await self.say(chat,'تعذر إكمال المعالجة. أرسل الملف مجددًا لاحقًا.')
-   except Exception:pass
-  finally:self.jobs.pop(chat,None)
- async def run(self):
-  secret=os.environ['WEBHOOK_SECRET'];url=os.environ['RENDER_EXTERNAL_URL'].rstrip('/')
-  if len(secret)<32 or not url.startswith('https://'):raise ValueError('Invalid webhook configuration')
-  app=web.Application(client_max_size=1024*1024);ready=False
-  async def health(request):return web.json_response({'ok':ready,'mode':'document-translation','version':'2.0'},status=200 if ready else 503)
-  async def webhook(request):
-   if not hmac.compare_digest(request.headers.get('X-Telegram-Bot-Api-Secret-Token',''),secret):raise web.HTTPUnauthorized()
-   try:u=await request.json()
-   except (ValueError,TypeError):raise web.HTTPBadRequest()
-   if not isinstance(u,dict):raise web.HTTPBadRequest()
-   uid=u.get('update_id')
-   if isinstance(uid,int) and uid in self.seen:return web.json_response({'ok':True})
-   if isinstance(uid,int):
-    self.seen[uid]=None
-    while len(self.seen)>2000:self.seen.popitem(last=False)
-   try:await self.handle(u)
-   except Exception as e:
-    if isinstance(uid,int):self.seen.pop(uid,None)
-    logging.warning('Webhook failed: %s',type(e).__name__);raise web.HTTPServiceUnavailable()
-   return web.json_response({'ok':True})
-  app.router.add_get('/',health);app.router.add_get('/health',health);app.router.add_post('/telegram',webhook)
-  runner=web.AppRunner(app);await runner.setup();await web.TCPSite(runner,'0.0.0.0',int(os.getenv('PORT','8080'))).start()
-  try:
-   async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as self.http:
-    await self.api('getMe')
-    await self.api('setMyCommands',commands=[{'command':a,'description':b} for a,b in [('start','اختيار طريقة الترجمة'),('help','الملفات المدعومة والتعليمات'),('privacy','خصوصية معالجة الملفات'),('review','مراجعة الدقة الطبية'),('status','حالة الملف'),('cancel','إلغاء المعالجة')]])
-    await self.api('setMyDescription',description='QMR Translate: ترجمة PDF النصي داخل Telegram. اختر ترجمة سطرية أو عربية كاملة. مجاني ضمن حدود الخدمة. لا ترسل بيانات مرضى تعريفية.')
-    await self.api('setWebhook',url=url+'/telegram',secret_token=secret,allowed_updates=['message','callback_query'],max_connections=5)
-    ready=True;await asyncio.Event().wait()
-  finally:
-   for task in list(self.jobs.values()):task.cancel()
-   await asyncio.gather(*list(self.jobs.values()),return_exceptions=True)
-   await runner.cleanup()
-if __name__=='__main__':asyncio.run(Bot(os.environ['BOT_TOKEN']).run())
+import asyncio
+import logging
+import os
+import random
+from dataclasses import dataclass
+from typing import Any
+from urllib.parse import quote_plus
+
+from aiohttp import ClientSession, web
+
+logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
+log = logging.getLogger("quran-bot")
+TELEGRAM_API = "https://api.telegram.org/bot{token}/{method}"
+QURAN_API = os.getenv("QURAN_API_BASE", "https://api.alquran.cloud/v1")
+PORT = int(os.getenv("PORT", "8080"))
+
+
+@dataclass(frozen=True)
+class Surah:
+    number: int
+    name: str
+    english_name: str
+    ayahs: int
+
+
+class QuranBot:
+    def __init__(self, token: str, session: ClientSession):
+        self.token = token
+        self.session = session
+        self.offset = 0
+        self.surahs: list[Surah] = []
+
+    async def telegram(self, method: str, **payload: Any) -> Any:
+        url = TELEGRAM_API.format(token=self.token, method=method)
+        async with self.session.post(url, json=payload, timeout=45) as response:
+            data = await response.json()
+            if not data.get("ok"):
+                raise RuntimeError(f"Telegram {method} failed")
+            return data["result"]
+
+    async def quran(self, path: str) -> Any:
+        async with self.session.get(f"{QURAN_API}/{path}", timeout=45) as response:
+            response.raise_for_status()
+            data = await response.json()
+            if data.get("code") != 200:
+                raise RuntimeError("Quran API request failed")
+            return data["data"]
+
+    async def load_surahs(self) -> None:
+        data = await self.quran("surah")
+        self.surahs = [Surah(x["number"], x["name"], x["englishName"], x["numberOfAyahs"]) for x in data]
+
+    @staticmethod
+    def main_keyboard() -> dict[str, Any]:
+        return {"inline_keyboard": [
+            [{"text": "📖 السور", "callback_data": "surahs:0"}, {"text": "🎲 آية عشوائية", "callback_data": "random"}],
+            [{"text": "🔎 طريقة البحث", "callback_data": "help_search"}],
+        ]}
+
+    async def send(self, chat_id: int, text: str, **kwargs: Any) -> None:
+        await self.telegram("sendMessage", chat_id=chat_id, text=text, **kwargs)
+
+    async def start(self, chat_id: int, first_name: str = "") -> None:
+        name = f" {first_name}" if first_name else ""
+        text = (f"السلام عليكم{name}!\n\n"
+                "أهلًا بك في رفيق القرآن. يمكنك تصفح السور، قراءة الآيات، سماع التلاوة، والبحث في نص القرآن.\n\n"
+                "اختر من القائمة أو استخدم /surah أو /search.")
+        await self.send(chat_id, text, reply_markup=self.main_keyboard())
+
+    def surah_keyboard(self, page: int = 0) -> dict[str, Any]:
+        page_size = 10
+        start = page * page_size
+        rows = [[{"text": f"{s.number}. {s.name} — {s.english_name}", "callback_data": f"surah:{s.number}:1"}]
+                for s in self.surahs[start:start + page_size]]
+        nav = []
+        if page > 0:
+            nav.append({"text": "‹ السابق", "callback_data": f"surahs:{page - 1}"})
+        if start + page_size < len(self.surahs):
+            nav.append({"text": "التالي ›", "callback_data": f"surahs:{page + 1}"})
+        if nav:
+            rows.append(nav)
+        rows.append([{"text": "🏠 الرئيسية", "callback_data": "home"}])
+        return {"inline_keyboard": rows}
+
+    async def show_surahs(self, chat_id: int, message_id: int | None = None, page: int = 0) -> None:
+        text = f"اختر السورة:\n\nالصفحة {page + 1} من 12"
+        if message_id:
+            await self.telegram("editMessageText", chat_id=chat_id, message_id=message_id,
+                                text=text, reply_markup=self.surah_keyboard(page))
+        else:
+            await self.send(chat_id, text, reply_markup=self.surah_keyboard(page))
+
+    async def show_ayah(self, chat_id: int, surah_no: int, ayah_no: int,
+                        message_id: int | None = None) -> None:
+        data = await self.quran(f"ayah/{surah_no}:{ayah_no}/editions/quran-uthmani,en.sahih")
+        arabic, english = data[0], data[1]
+        surah = next(s for s in self.surahs if s.number == surah_no)
+        text = (f"📖 {surah.name} — الآية {ayah_no}/{surah.ayahs}\n\n"
+                f"{arabic['text']}\n\nEnglish: {english['text']}")
+        nav = []
+        if ayah_no > 1:
+            nav.append({"text": "‹ السابقة", "callback_data": f"surah:{surah_no}:{ayah_no - 1}"})
+        if ayah_no < surah.ayahs:
+            nav.append({"text": "التالية ›", "callback_data": f"surah:{surah_no}:{ayah_no + 1}"})
+        keyboard = {"inline_keyboard": [nav,
+            [{"text": "🔊 استماع", "callback_data": f"audio:{surah_no}:{ayah_no}"}],
+            [{"text": "📚 السور", "callback_data": "surahs:0"}]]}
+        if message_id:
+            await self.telegram("editMessageText", chat_id=chat_id, message_id=message_id,
+                                text=text, reply_markup=keyboard)
+        else:
+            await self.send(chat_id, text, reply_markup=keyboard)
+
+    async def send_audio(self, chat_id: int, surah_no: int, ayah_no: int) -> None:
+        audio = await self.quran(f"ayah/{surah_no}:{ayah_no}/ar.alafasy")
+        await self.telegram("sendAudio", chat_id=chat_id, audio=audio["audio"],
+                            caption=f"تلاوة الآية {surah_no}:{ayah_no} — مشاري العفاسي")
+
+    async def random_ayah(self, chat_id: int) -> None:
+        surah = random.choice(self.surahs)
+        await self.show_ayah(chat_id, surah.number, random.randint(1, surah.ayahs))
+
+    async def handle_message(self, message: dict[str, Any]) -> None:
+        chat_id = message["chat"]["id"]
+        text = (message.get("text") or "").strip()
+        if text.startswith("/start"):
+            await self.start(chat_id, message.get("from", {}).get("first_name", ""))
+        elif text in ("/surah", "السور"):
+            await self.show_surahs(chat_id)
+        elif text in ("/search", "بحث"):
+            await self.send(chat_id, "اكتب كلمة أو عبارة للبحث، مثل:\n/search الحمد لله")
+        elif text.startswith("/search "):
+            query = text[8:].strip()
+            if not query:
+                await self.send(chat_id, "اكتب عبارة البحث بعد الأمر.")
+                return
+            results = await self.quran(f"search/{quote_plus(query)}/all/ar.sahih")
+            matches = results.get("matches", [])[:8]
+            if not matches:
+                await self.send(chat_id, "لم أجد نتائج لهذه العبارة.")
+                return
+            lines = [f"🔎 نتائج البحث عن: {query}\n"]
+            for match in matches:
+                lines.append(f"{match['surah']['name']} {match['numberInSurah']}\n{match['text']}\n")
+            await self.send(chat_id, "\n".join(lines))
+        elif text in ("/random", "آية"):
+            await self.random_ayah(chat_id)
+        elif text == "/help":
+            await self.send(chat_id, "الأوامر المتاحة:\n/start — القائمة الرئيسية\n/surah — تصفح السور\n/search كلمة — البحث\n/random — آية عشوائية")
+        else:
+            await self.send(chat_id, "استخدم /start لفتح القائمة الرئيسية، أو /help لعرض الأوامر.")
+
+    async def handle_callback(self, callback: dict[str, Any]) -> None:
+        await self.telegram("answerCallbackQuery", callback_query_id=callback["id"])
+        message = callback.get("message") or {}
+        chat_id, message_id = message["chat"]["id"], message["message_id"]
+        data = callback.get("data", "")
+        if data == "home":
+            await self.start(chat_id)
+        elif data == "random":
+            await self.random_ayah(chat_id)
+        elif data == "help_search":
+            await self.send(chat_id, "للبحث اكتب مثلًا:\n/search إن الله غفور رحيم")
+        elif data.startswith("surahs:"):
+            await self.show_surahs(chat_id, message_id, int(data.split(":")[1]))
+        elif data.startswith("surah:"):
+            _, surah, ayah = data.split(":")
+            await self.show_ayah(chat_id, int(surah), int(ayah), message_id)
+        elif data.startswith("audio:"):
+            _, surah, ayah = data.split(":")
+            await self.send_audio(chat_id, int(surah), int(ayah))
+
+    async def polling(self) -> None:
+        await self.load_surahs()
+        log.info("Loaded %s surahs", len(self.surahs))
+        while True:
+            try:
+                updates = await self.telegram("getUpdates", offset=self.offset, timeout=25,
+                                              allowed_updates=["message", "callback_query"])
+                for update in updates:
+                    self.offset = update["update_id"] + 1
+                    if "message" in update:
+                        await self.handle_message(update["message"])
+                    elif "callback_query" in update:
+                        await self.handle_callback(update["callback_query"])
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("Update loop failed; retrying")
+                await asyncio.sleep(3)
+
+
+async def health(_: web.Request) -> web.Response:
+    return web.json_response({"ok": True, "service": "quran-telegram-bot", "version": "1.0.0"})
+
+
+async def run() -> None:
+    token = os.getenv("BOT_TOKEN")
+    if not token:
+        raise RuntimeError("BOT_TOKEN is required")
+    async with ClientSession() as session:
+        bot = QuranBot(token, session)
+        app = web.Application()
+        app.router.add_get("/health", health)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        await web.TCPSite(runner, "0.0.0.0", PORT).start()
+        log.info("Health server listening on %s", PORT)
+        try:
+            await bot.polling()
+        finally:
+            await runner.cleanup()
+
+
+if __name__ == "__main__":
+    asyncio.run(run())

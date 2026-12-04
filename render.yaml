@@ -1,0 +1,11 @@
+services:
+  - type: worker
+    name: quran-telegram-bot
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: QURAN_API_BASE
+        value: https://api.alquran.cloud/v1
